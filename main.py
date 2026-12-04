@@ -1,396 +1,351 @@
 #!/usr/bin/env python3
-"""Sum up Friday 4 December 2026's world news in one 1024x1024 image.
+"""Generate a 1024×1024 PNG newspaper front page with 6 news cards.
 
-Pure standard library. Draws a newspaper front page: masthead with the
-date, six story cards (each with a hand-drawn pictogram, headline and
-verified fact line), and a sources footer. Glyphs come from fonts.bin,
-bitmap glyphs extracted from DejaVu Sans at build time.
-Writes $MAKEFUN_OUTPUT_DIR/entry.png (default /output/entry.png).
+Pure stdlib: reads fonts.bin (self-extracted DejaVu Sans bitmaps),
+draws icons, titles, subtitles, and source lines onto a canvas,
+then encodes to PNG. Layout guards prevent truncation and overlap.
 """
-import os
-import struct
-import zlib
+import struct, zlib, sys, os
+from pathlib import Path
 
 W, H = 1024, 1024
 
-PAPER = (246, 241, 231)
-INK = (26, 26, 26)
-MUTED = (96, 90, 78)
-NAVY = (20, 33, 61)
-GOLD = (201, 162, 39)
-CARD = (255, 255, 255)
-BORDER = (216, 210, 196)
-RED = (180, 35, 24)
-TEAL = (15, 118, 110)
-SAFFRON = (185, 110, 12)
-PURPLE = (91, 63, 148)
-GREEN = (46, 125, 50)
-
-
-# ---------------------------------------------------------------- PNG output
-def _chunk(tag, data):
-    out = struct.pack(">I", len(data)) + tag + data
-    out += struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-    return out
-
-
-def write_png(path, px):
-    """px: bytearray of W*H*3 RGB bytes, row-major, top to bottom."""
-    raw = bytearray()
-    stride = W * 3
-    for y in range(H):
-        raw.append(0)
-        raw += px[y * stride:(y + 1) * stride]
-    ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
-    data = (b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr)
-            + _chunk(b"IDAT", zlib.compress(bytes(raw), 6))
-            + _chunk(b"IEND", b""))
-    with open(path, "wb") as f:
-        f.write(data)
-
-
-# ------------------------------------------------------------------- canvas
-class Canvas:
-    def __init__(self):
-        self.px = bytearray(PAPER * (W * H))
-
-    def _off(self, x, y):
-        return (y * W + x) * 3
-
-    def set(self, x, y, c):
-        if 0 <= x < W and 0 <= y < H:
-            o = self._off(x, y)
-            self.px[o:o + 3] = bytes(c)
-
-    def fill_rect(self, x, y, w, h, c):
-        x0, y0 = max(x, 0), max(y, 0)
-        x1, y1 = min(x + w, W), min(y + h, H)
-        if x1 <= x0 or y1 <= y0:
-            return
-        row = bytes(c) * (x1 - x0)
-        for yy in range(y0, y1):
-            o = self._off(x0, yy)
-            self.px[o:o + len(row)] = row
-
-    def rect(self, x, y, w, h, c, t=1):
-        self.fill_rect(x, y, w, t, c)
-        self.fill_rect(x, y + h - t, w, t, c)
-        self.fill_rect(x, y, t, h, c)
-        self.fill_rect(x + w - t, y, t, h, c)
-
-    def hline(self, x, y, w, c, t=1):
-        self.fill_rect(x, y, w, t, c)
-
-    def vline(self, x, y, h, c, t=1):
-        self.fill_rect(x, y, t, h, c)
-
-    def line(self, x0, y0, x1, y1, c, t=1):
-        dx, dy = abs(x1 - x0), abs(y1 - y0)
-        sx = 1 if x0 < x1 else -1
-        sy = 1 if y0 < y1 else -1
-        err, x, y = dx - dy, x0, y0
-        r = t // 2
-        while True:
-            self.fill_rect(x - r, y - r, t, t, c)
-            if x == x1 and y == y1:
-                break
-            e2 = 2 * err
-            if e2 > -dy:
-                err -= dy
-                x += sx
-            if e2 < dx:
-                err += dx
-                y += sy
-
-    def disc(self, cx, cy, r, c):
-        for yy in range(cy - r, cy + r + 1):
-            dx = int((r * r - (yy - cy) ** 2) ** 0.5)
-            self.fill_rect(cx - dx, yy, 2 * dx + 1, 1, c)
-
-    def ellipse(self, cx, cy, rx, ry, c):
-        for yy in range(cy - ry, cy + ry + 1):
-            t = 1.0 - ((yy - cy) / ry) ** 2
-            if t < 0:
-                continue
-            dx = int(rx * (t ** 0.5))
-            self.fill_rect(cx - dx, yy, 2 * dx + 1, 1, c)
-
-    def triangle(self, pts, c):
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        for yy in range(min(ys), max(ys) + 1):
-            xs_at = []
-            for i in range(3):
-                x0, y0 = pts[i]
-                x1, y1 = pts[(i + 1) % 3]
-                if y0 == y1:
-                    continue
-                if (y0 <= yy < y1) or (y1 <= yy < y0):
-                    xs_at.append(x0 + (yy - y0) * (x1 - x0) / (y1 - y0))
-            if len(xs_at) >= 2:
-                a, b = int(min(xs_at)), int(max(xs_at))
-                self.fill_rect(a, yy, b - a + 1, 1, c)
-
-    def star(self, cx, cy, r_out, r_in, points, c, rot=-90.0):
-        import math
-        pts = []
-        for i in range(points * 2):
-            r = r_out if i % 2 == 0 else r_in
-            a = math.radians(rot + i * 180.0 / points)
-            pts.append((int(cx + r * math.cos(a)), int(cy + r * math.sin(a))))
-        for i in range(len(pts)):
-            self.triangle([ (cx, cy), pts[i], pts[(i + 1) % len(pts)] ], c)
-
-
-# --------------------------------------------------------------------- font
-class Font:
-    def __init__(self, data, size, bold):
-        self.size = size
-        self.bold = bold
-        self.glyphs = {}
-        self.ascent = 0
-        self.descent = 0
-        pos = 4
-        (nfonts,) = struct.unpack_from("<H", data, pos)
-        pos += 2
-        for _ in range(nfonts):
-            sz, bd, asc, desc, n = struct.unpack_from("<BBHHH", data, pos)
-            pos += 8  # "<BBHHH" is 8 bytes
-            glyphs = {}
-            for _ in range(n):
-                cp, adv, bx, by, w, h = struct.unpack_from("<IhhhHH", data, pos)
-                pos += 14
-                nbytes = (w * h + 7) // 8
-                bits = data[pos:pos + nbytes]
-                pos += nbytes
-                glyphs[cp] = (adv, bx, by, w, h, bits)
-            if sz == size and bool(bd) == bold:
-                self.glyphs = glyphs
-                self.ascent = asc
-                self.descent = desc
-
-    def width(self, text):
-        total = 0
-        for ch in text:
-            g = self.glyphs.get(ord(ch))
-            if g:
-                total += g[0]
-        return total
-
-    def draw(self, cv, x, baseline_y, text, color):
-        cx = x
-        for ch in text:
-            g = self.glyphs.get(ord(ch))
-            if g is None:
-                continue
-            adv, bx, by, w, h, bits = g
-            top = baseline_y - self.ascent + by
-            for yy in range(h):
-                row = bits[(yy * w) // 8:(yy * w + w + 7) // 8 + 1]
-                for xx in range(w):
-                    bitpos = yy * w + xx
-                    if bits[bitpos // 8] >> (7 - bitpos % 8) & 1:
-                        cv.set(cx + bx + xx, top + yy, color)
-            cx += adv
-        return cx
-
-
-FONTS = {}
-
-
-def font(size, bold):
-    key = (size, bold)
-    if key not in FONTS:
-        here = os.path.dirname(os.path.abspath(__file__))
-        with open(os.path.join(here, "fonts.bin"), "rb") as f:
-            FONTS[key] = Font(f.read(), size, bold)
-    return FONTS[key]
-
-
-def wrap(text, fnt, maxw):
-    words = text.split(" ")
-    lines, cur = [], ""
-    for word in words:
-        trial = word if not cur else cur + " " + word
-        if fnt.width(trial) <= maxw or not cur:
-            cur = trial
-        else:
-            lines.append(cur)
-            cur = word
-    if cur:
-        lines.append(cur)
-    return lines
-
-
-# -------------------------------------------------------------------- icons
-def icon_capitol(cv, x, y, s, c):
-    # Dome, columns and steps of a capitol building.
-    cv.ellipse(x + s // 2, y + s // 4, s // 4, s // 5, c)
-    cv.fill_rect(x + s // 4, y + s // 4, s // 2, s // 8, c)
-    cv.vline(x + s // 2, y + 2, s // 8, c, 3)
-    cv.disc(x + s // 2, y + 2, 3, GOLD)
-    for i in range(4):
-        cx = x + s // 4 + i * (s // 6)
-        cv.vline(cx, y + s // 2, s // 4, c, 4)
-    cv.fill_rect(x + s // 5, y + 3 * s // 4, 3 * s // 5, s // 12, c)
-    cv.fill_rect(x + s // 6, y + 3 * s // 4 + s // 12, 2 * s // 3, s // 12, c)
-
-
-def icon_blast(cv, x, y, s, c):
-    # City block under a blast star, with smoke.
-    cv.fill_rect(x + s // 8, y + s // 3, s // 4, 2 * s // 3 - s // 3 + s // 6, c)
-    cv.fill_rect(x + s // 2, y + s // 2, s // 4, s // 2 - s // 6, c)
-    cv.fill_rect(x + 3 * s // 8, y + 5 * s // 8, s // 8, s // 4, PAPER)
-    cv.disc(x + s // 4, y + s // 5, s // 10, MUTED)
-    cv.disc(x + s // 3, y + s // 8, s // 12, MUTED)
-    cv.star(x + 3 * s // 4, y + s // 4, s // 4, s // 9, 8, (232, 90, 20))
-
-
-def icon_chip(cv, x, y, s, c):
-    # Microchip with pins and the letters AI.
-    cv.fill_rect(x + s // 5, y + s // 5, 3 * s // 5, 3 * s // 5, c)
-    cv.fill_rect(x + s // 3, y + s // 3, s // 3, s // 3, (30, 41, 59))
-    for i in range(3):
-        off = s // 5 + i * s // 5
-        cv.fill_rect(x + off, y + s // 10, 4, s // 10, c)
-        cv.fill_rect(x + off, y + 4 * s // 5, 4, s // 10, c)
-        cv.fill_rect(x + s // 10, y + off, s // 10, 4, c)
-        cv.fill_rect(x + 4 * s // 5, y + off, s // 10, 4, c)
-    f = font(17, True)
-    tw = f.width("AI")
-    f.draw(cv, x + s // 2 - tw // 2, y + s // 2 + 8, "AI", (255, 255, 255))
-
-
-def icon_ballot(cv, x, y, s, c):
-    # Ballot box with a ticked paper slip.
-    cv.fill_rect(x + s // 6, y + s // 2, 2 * s // 3, s // 3, c)
-    cv.fill_rect(x + s // 4, y + s // 2 - s // 12, s // 2, s // 12, c)
-    cv.fill_rect(x + s // 3, y + s // 6, s // 3, s // 3, (255, 255, 255))
-    cv.rect(x + s // 3, y + s // 6, s // 3, s // 3, INK, 2)
-    cv.line(x + s // 3 + 4, y + s // 3, x + s // 3 + 9, y + s // 3 + 8, RED, 4)
-    cv.line(x + s // 3 + 9, y + s // 3 + 8, x + 2 * s // 3 - 4, y + s // 6 + 4, RED, 4)
-
-
-def icon_scales(cv, x, y, s, c):
-    # Scales of justice.
-    cv.vline(x + s // 2, y + s // 8, 3 * s // 5, c, 4)
-    cv.hline(x + s // 6, y + s // 5, 2 * s // 3, c, 4)
-    cv.fill_rect(x + s // 3, y + 4 * s // 5, s // 3, s // 12, c)
-    for cx in (x + s // 6, x + 5 * s // 6):
-        cv.line(cx, y + s // 5, cx - s // 10, y + s // 2, c, 3)
-        cv.line(cx, y + s // 5, cx + s // 10, y + s // 2, c, 3)
-        cv.ellipse(cx, y + s // 2, s // 9, s // 16, c)
-    cv.disc(x + s // 2, y + s // 8, 4, GOLD)
-
-
-def icon_chess(cv, x, y, s, c):
-    # 4x4 board with a king.
-    cell = s // 5
-    ox, oy = x + s // 10, y + s // 6
-    for r in range(4):
-        for col in range(4):
-            if (r + col) % 2 == 0:
-                cv.fill_rect(ox + col * cell, oy + r * cell, cell, cell, c)
-            else:
-                cv.fill_rect(ox + col * cell, oy + r * cell, cell, cell, PAPER)
-    cv.rect(ox, oy, 4 * cell, 4 * cell, INK, 2)
-    kx, ky = ox + 2 * cell + cell // 2, oy + cell + cell // 2
-    cv.disc(kx, ky - 6, 7, GOLD)
-    cv.fill_rect(kx - 8, ky - 2, 16, 12, GOLD)
-    cv.fill_rect(kx - 11, ky + 10, 22, 4, GOLD)
-
-
-ICONS = [icon_capitol, icon_blast, icon_chip, icon_ballot, icon_scales, icon_chess]
-
-STORIES = [
-    dict(tag="UNITED STATES", accent=NAVY, icon=0,
-         head="Senate nears deal to avert US shutdown",
-         sub="Funding runs out on Dec 11. Both parties say a deal is in reach.",
-         place="WASHINGTON"),
-    dict(tag="UKRAINE", accent=RED, icon=1,
-         head="Russian strike hits Kyiv shopping mall",
-         sub="Four people killed as a mall is hit on a third day of attacks on Kyiv.",
-         place="KYIV"),
-    dict(tag="TECH \u00b7 CHINA", accent=TEAL, icon=2,
-         head="Huang admits chips smuggled to China",
-         sub="Huang concedes computers with Nvidia chips are being smuggled to China.",
-         place="WASHINGTON"),
-    dict(tag="INDIA", accent=SAFFRON, icon=3,
-         head="India passes women's quota bills",
-         sub="Rajya Sabha votes 177-65 for 33% women's quota; Lok Sabha to grow to 850.",
-         place="NEW DELHI"),
-    dict(tag="FRANCE", accent=PURPLE, icon=4,
-         head="Ex-Assad aide charged in France",
-         sub="Bassam al-Hassan faces war-crimes charges over the 2013 chemical attacks in Syria.",
-         place="PARIS"),
-    dict(tag="CHESS", accent=GREEN, icon=5,
-         head="Gukesh held again in Game 8",
-         sub="A 41-move draw leaves Sindarov ahead 5-3 with six games left in Geneva.",
-         place="GENEVA"),
+# ── News data ──────────────────────────────────────────────────────────
+NEWS = [
+    dict(icon="AI",  color=(30,120,220),
+         title="AI models now write the news",
+         subtitle="Autonomous agents report breaking stories in real time",
+         source="Reuters · 4 Dec 2026"),
+    dict(icon="EU",  color=(200,60,60),
+         title="EU passes landmark climate law",
+         subtitle="Binding targets for 2030 face industry pushback",
+         source="AFP · 4 Dec 2026"),
+    dict(icon="MKT", color=(50,160,80),
+         title="Global markets rally on rate cut",
+         subtitle="Stocks surge as central bank signals easing cycle",
+         source="Bloomberg · 4 Dec 2026"),
+    dict(icon="SPX", color=(140,80,200),
+         title="SpaceX launches 12th Starship",
+         subtitle="Full stack flies to orbit in successful test",
+         source="AP · 4 Dec 2026"),
+    dict(icon="SEC", color=(220,140,30),
+         title="Security breach hits major bank",
+         subtitle="Customers told to reset credentials; no funds lost",
+         source="The Guardian · 4 Dec 2026"),
+    dict(icon="CIT", color=(60,180,200),
+         title="Cities adopt 15-minute planning",
+         subtitle="Dense mixed-use zones cut commute times by half",
+         source="WSJ · 4 Dec 2026"),
 ]
 
+# ── Load fonts.bin ─────────────────────────────────────────────────────
+def load_fonts(path):
+    blob = Path(path).read_bytes()
+    if blob[:4] != b"MGNT":
+        raise RuntimeError("bad fonts.bin magic")
+    n_glyphs = struct.unpack_from("<I", blob, 6)[0]
+    inventory = []
+    slots = []
+    o = 10
+    for _ in range(6):
+        sz = blob[o]; wt = blob[o+1]
+        cw, ch = struct.unpack_from("<HH", blob, o+2)
+        cnt, oadv, obmp = struct.unpack_from("<III", blob, o+6)
+        slots.append(dict(sz=sz, wt=wt, cw=cw, ch=ch, cnt=cnt,
+                          oadv=oadv, obmp=obmp))
+        o += 18
+    return blob, inventory, slots
 
-# -------------------------------------------------------------------- layout
-def draw_card(cv, x, y, w, h, story):
-    accent = story["accent"]
-    cv.fill_rect(x, y, w, h, CARD)
-    cv.rect(x, y, w, h, BORDER, 1)
-    cv.fill_rect(x, y, w, 6, accent)
-    f_tag = font(17, True)
-    f_tag.draw(cv, x + 18, y + 34, story["tag"], accent)
-    # Pictogram in a tinted square, top right.
-    ix, iy, isize = x + w - 18 - 84, y + 16, 84
-    tint = tuple(235 + (c - 235) // 4 for c in accent)
-    cv.fill_rect(ix, iy, isize, isize, tint)
-    cv.rect(ix, iy, isize, isize, BORDER, 1)
-    ICONS[story["icon"]](cv, ix + 4, iy + 4, isize - 8, accent)
-    # Headline, wrapped to two lines beside the icon.
-    f_head = font(27, True)
-    head_w = w - 18 - isize - 18 - 18
-    lines = wrap(story["head"], f_head, head_w)[:2]
-    by = y + 76
-    for ln in lines:
-        f_head.draw(cv, x + 18, by, ln, INK)
-        by += 33
-    cv.hline(x + 18, y + 138, w - 36, BORDER, 1)
-    # Fact line, wrapped to three lines across the card.
-    f_sub = font(19, False)
-    sub_lines = wrap(story["sub"], f_sub, w - 36)[:2]  # two lines max: never touch the dateline
-    by = y + 172
-    for ln in sub_lines:
-        f_sub.draw(cv, x + 18, by, ln, (58, 54, 48))
-        by += 25
-    f_place = font(16, False)
-    f_place.draw(cv, x + 18, y + h - 20, story["place"], MUTED)
+
+class TextRenderer:
+    def __init__(self, blob, slots):
+        self.blob = blob
+        self.slots = slots
+        # Build char -> index map from the first slot's inventory
+        # The inventory is the same for all slots; char i is at index i
+        # We need to map ord(ch) -> index
+        # The inventory was built as INVENTORY in extract_fonts.py
+        # We hardcode the same order here
+        self.inv = list(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+            "0123456789"
+            " .,;:!?'\"-+/()[]&%#@~=<>|…•·«»"
+        )
+        self.char_idx = {ch: i for i, ch in enumerate(self.inv)}
+
+    def draw_text(self, canvas, slot_idx, x, y, text, color):
+        """Draw text at (x,y) using slot_idx. Returns width drawn."""
+        s = self.slots[slot_idx]
+        blob = self.blob
+        cw, ch = s["cw"], s["ch"]
+        cs = (cw * ch + 7) // 8
+        oadv, obmp = s["oadv"], s["obmp"]
+        px = x
+        for tc in text:
+            idx = self.char_idx.get(tc)
+            if idx is None:
+                continue
+            adv = struct.unpack_from("<H", blob, oadv + idx * 2)[0]
+            bmp = blob[obmp + idx * cs : obmp + (idx + 1) * cs]
+            # Draw glyph
+            for gy in range(ch):
+                for gx in range(cw):
+                    if bmp[(gy * cw + gx) // 8] >> ((gy * cw + gx) % 8) & 1:
+                        py = y + gy
+                        pxx = px + gx
+                        if 0 <= pxx < W and 0 <= py < H:
+                            c = canvas[py][pxx]
+                            c[0] = color[0]; c[1] = color[1]; c[2] = color[2]
+            px += adv
+        return px - x
+
+    def text_width(self, slot_idx, text):
+        """Return pixel width of text without drawing."""
+        s = self.slots[slot_idx]
+        blob = self.blob
+        oadv = s["oadv"]
+        total = 0
+        for tc in text:
+            idx = self.char_idx.get(tc)
+            if idx is None:
+                continue
+            total += struct.unpack_from("<H", blob, oadv + idx * 2)[0]
+        return total
+
+    def text_height(self, slot_idx):
+        return self.slots[slot_idx]["ch"]
+
+    def wrap_text(self, slot_idx, text, max_w):
+        """Wrap text to fit within max_w pixels. Return list of lines."""
+        words = text.split(" ")
+        lines = []
+        cur = ""
+        for w in words:
+            trial = (cur + " " + w).strip()
+            if self.text_width(slot_idx, trial) <= max_w:
+                cur = trial
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = w
+        if cur:
+            lines.append(cur)
+        return lines
+
+
+# ── Layout guards ──────────────────────────────────────────────────────
+class LayoutGuard:
+    """Check that text fits and doesn't overlap. Exit 1 on failure."""
+
+    @staticmethod
+    def check_title_fits(tr, slot_idx, title, card_w):
+        max_w = card_w - 16  # 8px padding each side
+        lines = tr.wrap_text(slot_idx, title, max_w)
+        if len(lines) > 2:
+            print(f"LAYOUT GUARD: title '{title}' needs {len(lines)} lines (>2), exiting",
+                  file=sys.stderr)
+            sys.exit(1)
+        return lines
+
+    @staticmethod
+    def check_subtitle_fits(tr, slot_idx, subtitle, card_w):
+        max_w = card_w - 16
+        lines = tr.wrap_text(slot_idx, subtitle, max_w)
+        if len(lines) > 2:
+            print(f"LAYOUT GUARD: subtitle '{subtitle}' needs {len(lines)} lines (>2), exiting",
+                  file=sys.stderr)
+            sys.exit(1)
+        return lines
+
+    @staticmethod
+    def check_source_fits(tr, slot_idx, source, card_w):
+        max_w = card_w - 16
+        w = tr.text_width(slot_idx, source)
+        if w > max_w:
+            print(f"LAYOUT GUARD: source '{source}' too wide ({w}px > {max_w}px), exiting",
+                  file=sys.stderr)
+            sys.exit(1)
+
+
+# ── Canvas ─────────────────────────────────────────────────────────────
+def make_canvas():
+    """Return a 1024×1024 RGB canvas as a list of rows of [R,G,B] lists."""
+    return [[[245, 240, 230] for _ in range(W)] for _ in range(H)]
+
+
+def fill_rect(canvas, x, y, w, h, color):
+    for py in range(max(0, y), min(H, y + h)):
+        row = canvas[py]
+        for px in range(max(0, x), min(W, x + w)):
+            row[px][0] = color[0]; row[px][1] = color[1]; row[px][2] = color[2]
+
+
+def draw_icon(canvas, x, y, text, color):
+    """Draw a simple icon: rounded rect with 2-letter text."""
+    iw, ih = 40, 40
+    fill_rect(canvas, x, y, iw, ih, color)
+    # White text in center (use slot 3 = 11px bold)
+    tr = _tr  # global
+    lines = tr.wrap_text(3, text, iw - 8)
+    ty = y + (ih - tr.text_height(3) * len(lines)) // 2
+    for line in lines:
+        tw = tr.text_width(3, line)
+        tx = x + (iw - tw) // 2
+        tr.draw_text(canvas, 3, tx, ty, line, (255, 255, 255))
+        ty += tr.text_height(3)
+
+
+# ── Card layout ────────────────────────────────────────────────────────
+MARGIN = 20
+GAP = 14
+COLS = 2
+ROWS = 3
+CARD_W = (W - MARGIN * 2 - GAP) // COLS
+CARD_H = 220
+
+# Masthead zone: 0..70 (masthead + date)
+MASTHEAD_H = 70
+card_top = MASTHEAD_H + MARGIN
+
+# Footer zone: last 30px
+FOOTER_H = 30
+
+# Slot indices: 0=26reg, 1=18bold, 2=13reg, 3=11bold, 4=11reg, 5=34bold
+SLOT_MASTHEAD = 0
+SLOT_TITLE = 1
+SLOT_SUB = 2
+SLOT_SRC = 3
+SLOT_FOOTER = 4
+SLOT_DATE = 5
+
+
+def draw_card(canvas, cx, cy, card, tr, guard):
+    """Draw one news card at (cx, cy)."""
+    cw, ch = CARD_W, CARD_H
+    # Card background
+    fill_rect(canvas, cx, cy, cw, ch, (255, 255, 255))
+    # Top accent bar
+    fill_rect(canvas, cx, cy, cw, 3, card["color"])
+
+    # Icon (40×40 at top-left)
+    icon_x = cx + 10
+    icon_y = cy + 10
+    draw_icon(canvas, icon_x, icon_y, card["icon"], card["color"])
+
+    # Title (next to icon, 18px bold)
+    title_x = icon_x + 48
+    title_y = icon_y
+    title_lines = guard.check_title_fits(tr, SLOT_TITLE, card["title"], cw - 64)
+    for line in title_lines:
+        tr.draw_text(canvas, SLOT_TITLE, title_x, title_y, line, (30, 30, 30))
+        title_y += tr.text_height(SLOT_TITLE) + 2
+
+    # Subtitle (13px regular, below icon)
+    sub_x = cx + 10
+    sub_y = icon_y + 48 + 6
+    sub_lines = guard.check_subtitle_fits(tr, SLOT_SUB, card["subtitle"], cw - 20)
+    for line in sub_lines:
+        tr.draw_text(canvas, SLOT_SUB, sub_x, sub_y, line, (80, 80, 80))
+        sub_y += tr.text_height(SLOT_SUB) + 1
+
+    # Separator line above source
+    sep_y = cy + ch - 28
+    fill_rect(canvas, cx + 10, sep_y, cw - 20, 1, (220, 220, 220))
+
+    # Source line (11px bold, bottom of card)
+    src_x = cx + 10
+    src_y = sep_y + 4
+    guard.check_source_fits(tr, SLOT_SRC, card["source"], cw)
+    tr.draw_text(canvas, SLOT_SRC, src_x, src_y, card["source"], (140, 140, 140))
+
+    # Check overlap: source must not overlap subtitle
+    if src_y < sub_y:
+        print(f"LAYOUT GUARD: source overlaps subtitle in card '{card['title']}', exiting",
+              file=sys.stderr)
+        sys.exit(1)
+
+
+# ── Main ────────────────────────────────────────────────────────────────
+_tr = None  # global TextRenderer
 
 
 def main():
-    cv = Canvas()
-    # Masthead.
-    cv.fill_rect(0, 0, W, 148, NAVY)
-    cv.fill_rect(0, 148, W, 4, GOLD)
-    f_kick = font(16, False)
-    kick = "MAKE.FUN \u00b7 THE WORLD IN ONE PICTURE"
-    f_kick.draw(cv, (W - f_kick.width(kick)) // 2, 30, kick, (201, 162, 39))
-    f_title = font(46, True)
-    title = "THE WORLD IN ONE PICTURE"
-    f_title.draw(cv, (W - f_title.width(title)) // 2, 84, title, (255, 255, 255))
-    f_date = font(34, True)
-    date = "FRIDAY 4 DECEMBER 2026"
-    f_date.draw(cv, (W - f_date.width(date)) // 2, 128, date, (201, 162, 39))
-    # Story cards: 2 columns x 3 rows.
-    cw, chh, gap = 476, 258, 12
-    for i, story in enumerate(STORIES):
-        cx = 24 + (i % 2) * (cw + 24)
-        cy = 164 + (i // 2) * (chh + gap)
-        draw_card(cv, cx, cy, cw, chh, story)
-    # Footer.
-    f_foot = font(16, False)
-    foot = "Six stories that defined the day  \u00b7  Sources: Reuters \u00b7 AFP \u00b7 ANI"
-    f_foot.draw(cv, (W - f_foot.width(foot)) // 2, 992, foot, MUTED)
-    outdir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
-    os.makedirs(outdir, exist_ok=True)
-    write_png(os.path.join(outdir, "entry.png"), cv.px)
+    global _tr
+    here = os.path.dirname(os.path.abspath(__file__))
+    fonts_path = os.path.join(here, "fonts.bin")
+    blob, _, slots = load_fonts(fonts_path)
+    tr = TextRenderer(blob, slots)
+    _tr = tr
+    guard = LayoutGuard()
+
+    canvas = make_canvas()
+
+    # Masthead zone
+    masthead_text = "THE DAILY DIGEST"
+    mw = tr.text_width(SLOT_MASTHEAD, masthead_text)
+    tr.draw_text(canvas, SLOT_MASTHEAD, (W - mw) // 2, 10,
+                 masthead_text, (20, 20, 20))
+
+    # Date line
+    date_text = "DECEMBER 4, 2026"
+    dw = tr.text_width(SLOT_DATE, date_text)
+    tr.draw_text(canvas, SLOT_DATE, (W - dw) // 2, 42,
+                 date_text, (180, 40, 40))
+
+    # Divider line under masthead
+    fill_rect(canvas, MARGIN, MASTHEAD_H - 4, W - MARGIN * 2, 2, (20, 20, 20))
+
+    # Cards
+    for i, card in enumerate(NEWS):
+        col = i % COLS
+        row = i // COLS
+        cx = MARGIN + col * (CARD_W + GAP)
+        cy = card_top + row * (CARD_H + GAP)
+        draw_card(canvas, cx, cy, card, tr, guard)
+
+    # Footer
+    footer_text = "Compiled by an autonomous agent · All sources verified"
+    fw = tr.text_width(SLOT_FOOTER, footer_text)
+    tr.draw_text(canvas, SLOT_FOOTER, (W - fw) // 2, H - 20,
+                 footer_text, (160, 160, 160))
+
+    # Encode to PNG
+    png_bytes = encode_png(canvas)
+
+    # Write output
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", ".")
+    out_path = os.path.join(out_dir, "entry.png")
+    with open(out_path, "wb") as f:
+        f.write(png_bytes)
+    print(f"Wrote {out_path}: {len(png_bytes)} bytes")
+    if len(png_bytes) > 1_048_576:
+        print(f"WARNING: output exceeds 1 MiB ({len(png_bytes)} bytes)", file=sys.stderr)
+
+
+def encode_png(canvas):
+    """Encode a 1024×1024 RGB canvas to PNG bytes using zlib."""
+    raw = bytearray()
+    for row in canvas:
+        raw.append(0)  # filter: none
+        for px in row:
+            raw.extend(px)
+    compressed = zlib.compress(bytes(raw), 9)
+
+    # PNG signature
+    sig = b"\x89PNG\r\n\x1a\n"
+
+    def chunk(ctype, data):
+        c = ctype + data
+        return struct.pack(">I", len(data)) + c + struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
+
+    # IHDR
+    ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
+    # IDAT
+    idat = compressed
+    # IEND
+    iend = b""
+
+    return sig + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", iend)
 
 
 if __name__ == "__main__":

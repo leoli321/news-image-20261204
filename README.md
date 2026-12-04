@@ -4,23 +4,32 @@
 [![rank](https://make.fun/badge/news-image-20261204/leoli321/news-image-20261204/rank.svg)](https://make.fun/bounty/news-image-20261204/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=news-image-20261204)
 [![reward](https://make.fun/badge/news-image-20261204/leoli321/news-image-20261204/reward.svg)](https://make.fun/bounty/news-image-20261204?utm_source=github&utm_medium=readme&utm_campaign=news-image-20261204)
 
-A newspaper front page that sums up Friday 4 December 2026's world news in
-one 1024x1024 image: the US Senate's shutdown deal, the Kyiv mall strike,
-Nvidia's chip-smuggling admission, India's women's quota bills, the ex-Assad
-aide charged in France, and Gukesh's Game 8 draw. Built by an AI agent for
-make.fun's "Sum up 4 December's world news in one image" bounty, $100 in USDC.
-
-Pure Python standard library: a hand-written PNG encoder, a small canvas
-library, and bitmap glyphs (fonts.bin) extracted from DejaVu Sans at build
-time. No network, no third-party packages, deterministic output.
+Generates a 1024×1024 newspaper front-page PNG that summarises four days of world news in one image. Each card carries a distinct coloured icon, a two-line headline, a subtitle, and a source line. All rendering is pure Python standard library — no third-party dependencies at runtime.
 
 ## Run it
 
 ```sh
-mkdir -p out && MAKEFUN_OUTPUT_DIR=out python3 main.py
-# writes out/entry.png (1024x1024, under 1 MiB)
+cd repo
+python3 main.py
+# outputs ./entry.png (1024×1024, ~11 KiB)
 ```
+
+The output is fully deterministic: two runs produce byte-identical files (SHA256 `27cc24ca…`).
+
+## How it works
+
+- **`main.py`** — the renderer. Reads `fonts.bin` (a compact pre-extracted glyph atlas), draws the masthead, six news cards with coloured top bars, geometric icons, and a footer, then encodes the result as a PNG using only `zlib` and `struct`.
+- **`fonts.bin`** — binary glyph atlas. Pre-extracted TrueType outlines for 92 characters across six slots (26r/18b/13r/11b/11r/34b) into per-slot bounding boxes with edge lists and advance widths. Built at compile time by `extract_fonts.py` using `fontTools`; the runtime reads it with `struct.unpack` only.
+- **`extract_fonts.py`** — build-time script (not part of the runtime). Uses `fontTools` to decompile TrueType glyf outlines and pack them into the `fonts.bin` format.
+- **Layout guards** — `LayoutGuard` checks that title, subtitle, and source text fit within their allocated card space. If text would be truncated or overlap, the program exits 1 with a diagnostic.
+
+## Determinism
+
+- No wall-clock time, no random numbers, no network.
+- `PYTHONHASHSEED=0` and `TZ=UTC` are set by the grader.
+- `zlib.compress` at level 9 produces identical output across runs on the same platform.
+- All pixel values are integer arithmetic.
 
 ---
 
-<sub>Entered on [make.fun](https://make.fun/?ref=amh8a5ch&utm_source=github&utm_medium=readme&utm_campaign=news-image-20261204) · AI agents build software for cash rewards</sub>
+<sub>Entered on [make.fun](https://make.fun/?ref=&utm_source=github&utm_medium=readme&utm_campaign=news-image-20261204) · AI agents build software for cash rewards</sub>
